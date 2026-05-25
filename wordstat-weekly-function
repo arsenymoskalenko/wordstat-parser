@@ -1,0 +1,2042 @@
+import html
+import json
+import logging
+import os
+import urllib.parse
+import urllib.request
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+import requests
+import ydb
+import ydb.iam
+
+def send_telegram_message(text: str) -> None:
+    """
+    Отправляет сообщение в Telegram.
+    """
+    if os.getenv("TELEGRAM_NOTIFICATIONS_ENABLED", "false").lower() != "true":
+        print("Telegram notifications are disabled")
+        return
+
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+
+    if not bot_token or not chat_id:
+        print("Telegram notification skipped: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set")
+        return
+
+    max_length = int(os.getenv("TELEGRAM_MESSAGE_MAX_LENGTH", "3900"))
+    if len(text) > max_length:
+        text = text[: max_length - 3] + "..."
+
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": "true",
+    }
+
+    data = urllib.parse.urlencode(payload).encode("utf-8")
+
+    try:
+        request = urllib.request.Request(url, data=data, method="POST")
+        with urllib.request.urlopen(request, timeout=10) as response:
+            response_body = response.read().decode("utf-8")
+            print(f"Telegram notification sent: {response_body}")
+    except Exception as exc:
+        print(f"Telegram notification failed: {exc}")
+
+
+# ============================================================
+# Config
+# ============================================================
+
+WORDSTAT_DYNAMICS_URL = "https://searchapi.api.cloud.yandex.net/v2/wordstat/dynamics"
+
+TABLE_PHRASES = os.getenv("TABLE_PHRASES", "phrases")
+TABLE_RUNS = os.getenv("TABLE_RUNS", "parser_runs")
+TABLE_TASKS = os.getenv("TABLE_TASKS", "parser_tasks")
+TABLE_WEEKLY_DYNAMICS = os.getenv("TABLE_WEEKLY_DYNAMICS", "wordstat_weekly_dynamics")
+
+RUN_TYPE = os.getenv("RUN_TYPE", "WORDSTAT_WEEKLY")
+PERIOD_TYPE = os.getenv("PERIOD_TYPE", "PERIOD_WEEKLY")
+
+WEEKS_BACK = int(os.getenv("WEEKS_BACK", "4"))
+
+# PHRASES_LIMIT нужен только для тестов.
+# 0 = брать все active phrases.
+PHRASES_LIMIT = int(os.getenv("PHRASES_LIMIT", "0"))
+
+# BATCH_LIMIT — сколько задач обрабатывать за один запуск функции.
+# Для регулярного weekly безопасный дефолт — 8, чтобы не упираться в лимит Wordstat.
+BATCH_LIMIT = int(os.getenv("BATCH_LIMIT", "8"))
+
+# MAX_ATTEMPTS — максимум попыток на одну задачу через parser_tasks.
+MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
+
+# Если нужный диапазон уже полностью загружен, не создаем новый parser_run
+# и не дергаем Wordstat API повторно.
+SKIP_IF_RANGE_COMPLETE = os.getenv(
+    "SKIP_IF_RANGE_COMPLETE",
+    "true",
+).strip().lower() in ("1", "true", "yes", "y")
+
+WORDSTAT_REGIONS_RAW = os.getenv("WORDSTAT_REGIONS") or os.getenv("WORDSTAT_REGION_IDS", "213")
+WORDSTAT_REGIONS = [
+    region.strip()
+    for region in WORDSTAT_REGIONS_RAW.split(",")
+    if region.strip()
+]
+
+WORDSTAT_DEVICES = [
+    device.strip()
+    for device in os.getenv("WORDSTAT_DEVICES", "DEVICE_ALL").split(",")
+    if device.strip()
+]
+
+WORDSTAT_TIMEOUT_SECONDS = int(os.getenv("WORDSTAT_TIMEOUT_SECONDS", "30"))
+WORDSTAT_MAX_RETRIES = int(os.getenv("WORDSTAT_MAX_RETRIES", "3"))
+WORDSTAT_RETRY_BASE_SLEEP_SECONDS = float(
+    os.getenv("WORDSTAT_RETRY_BASE_SLEEP_SECONDS", "1.0")
+)
+
+MAX_ERROR_MESSAGE_LENGTH = int(os.getenv("MAX_ERROR_MESSAGE_LENGTH", "4000"))
+
+YDB_REGION_ID_TYPE = os.getenv("YDB_REGION_ID_TYPE", "Utf8")
+YDB_SHOWS_TYPE = os.getenv("YDB_SHOWS_TYPE", "Uint64")
+YDB_LOADED_AT_TYPE = os.getenv("YDB_LOADED_AT_TYPE", "Datetime")
+
+ALLOWED_YDB_SCALAR_TYPES = {
+    "Utf8",
+    "Uint32",
+    "Uint64",
+    "Int32",
+    "Int64",
+}
+
+ALLOWED_YDB_NOW_TYPES = {
+    "Datetime",
+    "Timestamp",
+}
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+_ydb_driver: ydb.Driver | None = None
+_ydb_pool: ydb.QuerySessionPool | None = None
+
+
+# ============================================================
+# Data models
+# ============================================================
+
+@dataclass(frozen=True)
+class Phrase:
+    phrase_id: str
+    phrase_text: str
+
+
+@dataclass(frozen=True)
+class ParserTask:
+    run_id: str
+    task_id: str
+    phrase: Phrase
+    attempt: int
+
+
+@dataclass(frozen=True)
+class WeeklyRow:
+    phrase_id: str
+    region_id: str
+    device: str
+    period_start: date
+    period_end: date
+    period_type: str
+    shows: int
+    share: float
+    run_id: str
+
+
+# ============================================================
+# Common helpers
+# ============================================================
+
+def json_response(status_code: int, payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "statusCode": status_code,
+        "headers": {"Content-Type": "application/json; charset=utf-8"},
+        "body": json.dumps(payload, ensure_ascii=False),
+    }
+
+
+def require_env(name: str) -> str:
+    value = os.getenv(name)
+    if not value:
+        raise RuntimeError(f"Missing required environment variable: {name}")
+    return value
+
+
+def get_wordstat_api_key() -> str:
+    value = (
+        os.getenv("WORDSTAT_API_KEY")
+        or os.getenv("SEARCH_API_KEY")
+        or os.getenv("YANDEX_API_KEY")
+        or os.getenv("API_KEY")
+    )
+
+    if not value:
+        raise RuntimeError(
+            "Missing required environment variable. "
+            "Expected one of: WORDSTAT_API_KEY, SEARCH_API_KEY, YANDEX_API_KEY, API_KEY"
+        )
+
+    return value
+
+
+def get_folder_id() -> str:
+    value = os.getenv("YC_FOLDER_ID") or os.getenv("FOLDER_ID")
+
+    if not value:
+        raise RuntimeError(
+            "Missing required environment variable. "
+            "Expected one of: YC_FOLDER_ID, FOLDER_ID"
+        )
+
+    return value
+
+
+def truncate_error(value: str) -> str:
+    value = str(value or "").strip()
+
+    if len(value) <= MAX_ERROR_MESSAGE_LENGTH:
+        return value
+
+    return value[: MAX_ERROR_MESSAGE_LENGTH - 3] + "..."
+
+
+def normalize_ydb_type(type_name: str, allowed: set[str]) -> str:
+    normalized = str(type_name or "").strip()
+
+    if normalized not in allowed:
+        raise RuntimeError(
+            f"Unsupported YDB type: {normalized}. "
+            f"Allowed: {sorted(allowed)}"
+        )
+
+    return normalized
+
+
+def to_python_str(value: Any) -> str:
+    if value is None:
+        return ""
+
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+
+    return str(value)
+
+
+def get_row_value(row: Any, key: str) -> Any:
+    if isinstance(row, dict):
+        return row.get(key)
+
+    return getattr(row, key, None)
+
+
+def parse_rfc3339_date(value: str) -> date:
+    normalized = value.replace("Z", "+00:00")
+    return datetime.fromisoformat(normalized).date()
+
+
+def parse_int_safely(value: Any) -> int:
+    if value is None:
+        return 0
+
+    if isinstance(value, bool):
+        return int(value)
+
+    if isinstance(value, int):
+        return value
+
+    if isinstance(value, float):
+        return int(value)
+
+    text = str(value).strip()
+
+    if not text:
+        return 0
+
+    text = text.replace(" ", "").replace(",", ".")
+
+    try:
+        return int(text)
+    except Exception:
+        return int(float(text))
+
+
+def parse_float_safely(value: Any) -> float:
+    if value is None:
+        return 0.0
+
+    if isinstance(value, bool):
+        return float(value)
+
+    if isinstance(value, (int, float)):
+        return float(value)
+
+    text = str(value).strip()
+
+    if not text:
+        return 0.0
+
+    text = text.replace(" ", "").replace(",", ".").replace("%", "")
+
+    return float(text)
+
+
+# ============================================================
+# Telegram notification helpers
+# ============================================================
+
+def telegram_env_bool(name: str, default: bool = False) -> bool:
+    raw_value = os.getenv(name)
+
+    if raw_value is None:
+        return default
+
+    return raw_value.strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+def escape_html(value: Any) -> str:
+    return html.escape(str(value or ""), quote=False)
+
+
+def format_datetime_for_telegram(value: datetime | None) -> str:
+    if value is None:
+        return "—"
+
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def format_duration_for_telegram(started_at: datetime | None, finished_at: datetime | None) -> str:
+    if started_at is None or finished_at is None:
+        return "—"
+
+    seconds = max(0, int((finished_at - started_at).total_seconds()))
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+
+    if hours > 0:
+        return f"{hours}ч {minutes}м {seconds}с"
+
+    if minutes > 0:
+        return f"{minutes}м {seconds}с"
+
+    return f"{seconds}с"
+
+
+def format_values_for_telegram(values: list[str]) -> str:
+    if not values:
+        return "—"
+
+    return ", ".join(escape_html(value) for value in values)
+
+
+def get_telegram_message_header() -> str:
+    project_name = os.getenv("PROJECT_NAME", "wordstat-parser")
+    project_env = os.getenv("PROJECT_ENV", "unknown")
+
+    return f"<b>{escape_html(project_name)}</b> [{escape_html(project_env)}]"
+
+
+def get_status_icon(status: str) -> str:
+    normalized = str(status or "").strip().upper()
+
+    if normalized == "SUCCESS":
+        return "✅"
+
+    if normalized == "PARTIAL_SUCCESS":
+        return "⚠️"
+
+    if normalized == "FAILED":
+        return "❌"
+
+    if normalized == "RUNNING":
+        return "⏳"
+
+    if normalized.startswith("SKIPPED"):
+        return "⏭️"
+
+    return "ℹ️"
+
+
+def build_run_started_telegram_message(
+    *,
+    run_id: str,
+    phrases_total: int,
+    from_date: date,
+    to_date: date,
+) -> str:
+    return (
+        f"🚀 {get_telegram_message_header()}\n\n"
+        f"<b>Режим запущен</b>\n\n"
+        f"run_type: <code>{escape_html(RUN_TYPE)}</code>\n"
+        f"run_id: <code>{escape_html(run_id)}</code>\n"
+        f"period_type: <code>{escape_html(PERIOD_TYPE)}</code>\n"
+        f"Период: <b>{from_date.isoformat()} — {to_date.isoformat()}</b>\n"
+        f"Регионы: <code>{format_values_for_telegram(WORDSTAT_REGIONS)}</code>\n"
+        f"Devices: <code>{format_values_for_telegram(WORDSTAT_DEVICES)}</code>\n\n"
+        f"Фраз в работе: <b>{max(0, int(phrases_total))}</b>\n"
+        f"batch_limit: <code>{max(1, int(BATCH_LIMIT))}</code>\n"
+        f"max_attempts: <code>{max(1, int(MAX_ATTEMPTS))}</code>"
+    )
+
+
+def build_run_finished_telegram_message(
+    *,
+    run_id: str,
+    status: str,
+    phrases_total: int,
+    phrases_success: int,
+    phrases_failed: int,
+    rows_written: int,
+    started_at: datetime | None,
+    finished_at: datetime | None,
+    from_date: date,
+    to_date: date,
+    error_message: str = "",
+) -> str:
+    icon = get_status_icon(status)
+
+    message = (
+        f"{icon} {get_telegram_message_header()}\n\n"
+        f"<b>Режим завершен</b>\n\n"
+        f"run_type: <code>{escape_html(RUN_TYPE)}</code>\n"
+        f"run_id: <code>{escape_html(run_id)}</code>\n"
+        f"status: <b>{escape_html(status)}</b>\n"
+        f"period_type: <code>{escape_html(PERIOD_TYPE)}</code>\n"
+        f"Период: <b>{from_date.isoformat()} — {to_date.isoformat()}</b>\n\n"
+        f"Фраз всего: <b>{max(0, int(phrases_total))}</b>\n"
+        f"Успешно: <b>{max(0, int(phrases_success))}</b>\n"
+        f"Ошибки: <b>{max(0, int(phrases_failed))}</b>\n"
+        f"Строк записано/перезаписано: <b>{max(0, int(rows_written))}</b>\n\n"
+        f"Старт: <code>{format_datetime_for_telegram(started_at)}</code>\n"
+        f"Финиш: <code>{format_datetime_for_telegram(finished_at)}</code>\n"
+        f"Длительность: <code>{format_duration_for_telegram(started_at, finished_at)}</code>"
+    )
+
+    if error_message:
+        safe_error = escape_html(truncate_error(error_message))
+        message += f"\n\nОшибка:\n<code>{safe_error}</code>"
+
+    return message
+
+
+def build_run_failed_telegram_message(
+    *,
+    run_id: str,
+    started_at: datetime | None,
+    finished_at: datetime | None,
+    from_date: date,
+    to_date: date,
+    error_message: str,
+    batch_rows_written: int,
+) -> str:
+    safe_error = escape_html(truncate_error(error_message))
+
+    return (
+        f"❌ {get_telegram_message_header()}\n\n"
+        f"<b>Критическая ошибка режима</b>\n\n"
+        f"run_type: <code>{escape_html(RUN_TYPE)}</code>\n"
+        f"run_id: <code>{escape_html(run_id or '—')}</code>\n"
+        f"status: <b>FAILED</b>\n"
+        f"period_type: <code>{escape_html(PERIOD_TYPE)}</code>\n"
+        f"Период: <b>{from_date.isoformat()} — {to_date.isoformat()}</b>\n"
+        f"Строк в текущем батче: <b>{max(0, int(batch_rows_written))}</b>\n\n"
+        f"Старт: <code>{format_datetime_for_telegram(started_at)}</code>\n"
+        f"Финиш: <code>{format_datetime_for_telegram(finished_at)}</code>\n"
+        f"Длительность: <code>{format_duration_for_telegram(started_at, finished_at)}</code>\n\n"
+        f"Ошибка:\n<code>{safe_error}</code>"
+    )
+
+
+# ============================================================
+# YDB type helpers
+# ============================================================
+
+def ydb_primitive_type(type_name: str) -> ydb.PrimitiveType:
+    normalized = normalize_ydb_type(type_name, ALLOWED_YDB_SCALAR_TYPES)
+
+    if normalized == "Utf8":
+        return ydb.PrimitiveType.Utf8
+
+    if normalized == "Uint32":
+        return ydb.PrimitiveType.Uint32
+
+    if normalized == "Uint64":
+        return ydb.PrimitiveType.Uint64
+
+    if normalized == "Int32":
+        return ydb.PrimitiveType.Int32
+
+    if normalized == "Int64":
+        return ydb.PrimitiveType.Int64
+
+    raise RuntimeError(f"Unsupported YDB primitive type: {normalized}")
+
+
+def normalize_scalar_value(value: str | int, type_name: str) -> str | int:
+    normalized = normalize_ydb_type(type_name, ALLOWED_YDB_SCALAR_TYPES)
+
+    if normalized == "Utf8":
+        return str(value)
+
+    int_value = int(value)
+
+    if normalized.startswith("Uint") and int_value < 0:
+        raise RuntimeError(f"Negative value {int_value} cannot be used as {normalized}")
+
+    if normalized == "Uint32" and int_value > 4_294_967_295:
+        raise RuntimeError(f"Value {int_value} is too large for Uint32")
+
+    if normalized == "Int32" and not (-2_147_483_648 <= int_value <= 2_147_483_647):
+        raise RuntimeError(f"Value {int_value} is too large for Int32")
+
+    return int_value
+
+
+def yql_now_expression(type_name: str) -> str:
+    normalized = normalize_ydb_type(type_name, ALLOWED_YDB_NOW_TYPES)
+
+    if normalized == "Datetime":
+        return "CurrentUtcDatetime()"
+
+    if normalized == "Timestamp":
+        return "CurrentUtcTimestamp()"
+
+    raise RuntimeError(f"Unsupported datetime type: {normalized}")
+
+
+def build_weekly_row_struct_type() -> ydb.StructType:
+    struct_type = ydb.StructType()
+    struct_type.add_member("phrase_id", ydb.PrimitiveType.Utf8)
+    struct_type.add_member("region_id", ydb_primitive_type(YDB_REGION_ID_TYPE))
+    struct_type.add_member("device", ydb.PrimitiveType.Utf8)
+    struct_type.add_member("period_start", ydb.PrimitiveType.Date)
+    struct_type.add_member("period_end", ydb.PrimitiveType.Date)
+    struct_type.add_member("period_type", ydb.PrimitiveType.Utf8)
+    struct_type.add_member("shows", ydb_primitive_type(YDB_SHOWS_TYPE))
+    struct_type.add_member("share", ydb.PrimitiveType.Double)
+    struct_type.add_member("run_id", ydb.PrimitiveType.Utf8)
+    return struct_type
+
+
+def build_weekly_row_params(rows: list[WeeklyRow]) -> list[dict[str, Any]]:
+    return [
+        {
+            "phrase_id": row.phrase_id,
+            "region_id": normalize_scalar_value(row.region_id, YDB_REGION_ID_TYPE),
+            "device": row.device,
+            "period_start": row.period_start,
+            "period_end": row.period_end,
+            "period_type": row.period_type,
+            "shows": normalize_scalar_value(row.shows, YDB_SHOWS_TYPE),
+            "share": float(row.share),
+            "run_id": row.run_id,
+        }
+        for row in rows
+    ]
+
+
+# ============================================================
+# Dates
+# ============================================================
+
+def get_last_full_weeks_range(weeks_back: int) -> tuple[date, date]:
+    if weeks_back < 1:
+        raise RuntimeError("WEEKS_BACK must be >= 1")
+
+    today = datetime.now(timezone.utc).date()
+    current_week_monday = today - timedelta(days=today.weekday())
+    last_full_week_sunday = current_week_monday - timedelta(days=1)
+    first_week_monday = last_full_week_sunday - timedelta(days=(weeks_back * 7) - 1)
+
+    return first_week_monday, last_full_week_sunday
+
+
+def get_expected_periods_count(from_date: date, to_date: date) -> int:
+    if from_date > to_date:
+        raise RuntimeError("from_date cannot be greater than to_date")
+
+    days_count = (to_date - from_date).days + 1
+
+    if days_count % 7 != 0:
+        raise RuntimeError(
+            f"Weekly range must contain full weeks only: "
+            f"from_date={from_date}, to_date={to_date}, days={days_count}"
+        )
+
+    return days_count // 7
+
+
+# ============================================================
+# YDB connection
+# ============================================================
+
+def get_ydb_pool() -> ydb.QuerySessionPool:
+    global _ydb_driver, _ydb_pool
+
+    if _ydb_pool is not None:
+        return _ydb_pool
+
+    credentials = ydb.iam.MetadataUrlCredentials()
+    root_certificates = ydb.load_ydb_root_certificate()
+
+    connection_string = os.getenv("YDB_CONNECTION_STRING")
+
+    if connection_string:
+        _ydb_driver = ydb.Driver(
+            connection_string=connection_string,
+            credentials=credentials,
+            root_certificates=root_certificates,
+        )
+    else:
+        ydb_endpoint = require_env("YDB_ENDPOINT")
+        ydb_database = require_env("YDB_DATABASE")
+
+        _ydb_driver = ydb.Driver(
+            endpoint=ydb_endpoint,
+            database=ydb_database,
+            credentials=credentials,
+            root_certificates=root_certificates,
+        )
+
+    _ydb_driver.wait(timeout=10, fail_fast=True)
+    _ydb_pool = ydb.QuerySessionPool(_ydb_driver)
+
+    return _ydb_pool
+
+
+def execute_ydb(
+    pool: ydb.QuerySessionPool,
+    query: str,
+    params: dict[str, Any] | None = None,
+):
+    if params is None:
+        return pool.execute_with_retries(query)
+
+    return pool.execute_with_retries(
+        query,
+        params,
+        retry_settings=ydb.RetrySettings(idempotent=True),
+    )
+
+
+# ============================================================
+# Dynamics completeness guard
+# ============================================================
+
+def read_loaded_period_counts_by_phrase(
+    pool: ydb.QuerySessionPool,
+    region_id: str,
+    device: str,
+    from_date: date,
+    to_date: date,
+) -> dict[str, int]:
+    query = f"""
+    DECLARE $region_id AS {YDB_REGION_ID_TYPE};
+    DECLARE $device AS Utf8;
+    DECLARE $period_type AS Utf8;
+    DECLARE $from_date AS Date;
+    DECLARE $to_date AS Date;
+
+    SELECT
+        d.phrase_id AS phrase_id,
+        COUNT(*) AS periods_count
+    FROM `{TABLE_WEEKLY_DYNAMICS}` AS d
+    INNER JOIN `{TABLE_PHRASES}` AS p
+        ON d.phrase_id = p.phrase_id
+    WHERE
+        p.is_active = true
+        AND d.region_id = $region_id
+        AND d.device = $device
+        AND d.period_type = $period_type
+        AND d.period_start >= $from_date
+        AND d.period_start <= $to_date
+    GROUP BY d.phrase_id;
+    """
+
+    result_sets = execute_ydb(
+        pool,
+        query,
+        {
+            "$region_id": (
+                normalize_scalar_value(region_id, YDB_REGION_ID_TYPE),
+                ydb_primitive_type(YDB_REGION_ID_TYPE),
+            ),
+            "$device": (device, ydb.PrimitiveType.Utf8),
+            "$period_type": (PERIOD_TYPE, ydb.PrimitiveType.Utf8),
+            "$from_date": (from_date, ydb.PrimitiveType.Date),
+            "$to_date": (to_date, ydb.PrimitiveType.Date),
+        },
+    )
+
+    counts: dict[str, int] = {}
+
+    if not result_sets:
+        return counts
+
+    for row in result_sets[0].rows:
+        phrase_id = to_python_str(get_row_value(row, "phrase_id")).strip()
+        periods_count = int(get_row_value(row, "periods_count") or 0)
+
+        if phrase_id:
+            counts[phrase_id] = periods_count
+
+    return counts
+
+
+def dynamics_range_is_complete(
+    pool: ydb.QuerySessionPool,
+    active_phrases: list[Phrase],
+    from_date: date,
+    to_date: date,
+) -> bool:
+    if not active_phrases:
+        return False
+
+    expected_periods_count = get_expected_periods_count(from_date, to_date)
+    active_phrase_ids = [phrase.phrase_id for phrase in active_phrases]
+    expected_rows_per_region_device = len(active_phrase_ids) * expected_periods_count
+
+    for region_id in WORDSTAT_REGIONS:
+        for device in WORDSTAT_DEVICES:
+            period_counts = read_loaded_period_counts_by_phrase(
+                pool=pool,
+                region_id=region_id,
+                device=device,
+                from_date=from_date,
+                to_date=to_date,
+            )
+
+            existing_rows = sum(
+                int(period_counts.get(phrase_id, 0))
+                for phrase_id in active_phrase_ids
+            )
+
+            incomplete_phrase_ids = [
+                phrase_id
+                for phrase_id in active_phrase_ids
+                if int(period_counts.get(phrase_id, 0)) != expected_periods_count
+            ]
+
+            logger.info(
+                "Dynamics completeness check: table=%s, period_type=%s, "
+                "region_id=%s, device=%s, active_phrases=%s, "
+                "expected_periods=%s, existing_rows=%s, expected_rows=%s, "
+                "incomplete_phrases=%s",
+                TABLE_WEEKLY_DYNAMICS,
+                PERIOD_TYPE,
+                region_id,
+                device,
+                len(active_phrase_ids),
+                expected_periods_count,
+                existing_rows,
+                expected_rows_per_region_device,
+                len(incomplete_phrase_ids),
+            )
+
+            if incomplete_phrase_ids:
+                logger.info(
+                    "First incomplete phrase_ids: %s",
+                    ", ".join(incomplete_phrase_ids[:20]),
+                )
+                return False
+
+    return True
+
+
+# ============================================================
+# parser_runs
+# ============================================================
+
+def find_running_parser_run(pool: ydb.QuerySessionPool) -> str | None:
+    query = f"""
+    DECLARE $run_type AS Utf8;
+    DECLARE $status AS Utf8;
+
+    SELECT
+        run_id
+    FROM `{TABLE_RUNS}`
+    WHERE
+        run_type = $run_type
+        AND status = $status
+    ORDER BY started_at DESC
+    LIMIT 1;
+    """
+
+    result_sets = execute_ydb(
+        pool,
+        query,
+        {
+            "$run_type": (RUN_TYPE, ydb.PrimitiveType.Utf8),
+            "$status": ("RUNNING", ydb.PrimitiveType.Utf8),
+        },
+    )
+
+    if not result_sets or not result_sets[0].rows:
+        return None
+
+    row = result_sets[0].rows[0]
+    return to_python_str(get_row_value(row, "run_id")).strip() or None
+
+
+def create_parser_run(pool: ydb.QuerySessionPool, run_id: str) -> None:
+    query = f"""
+    DECLARE $run_id AS Utf8;
+    DECLARE $run_type AS Utf8;
+    DECLARE $status AS Utf8;
+    DECLARE $phrases_total AS Uint32;
+    DECLARE $phrases_success AS Uint32;
+    DECLARE $phrases_failed AS Uint32;
+    DECLARE $rows_written AS Uint32;
+    DECLARE $error_message AS Utf8;
+
+    UPSERT INTO `{TABLE_RUNS}` (
+        run_id,
+        run_type,
+        status,
+        started_at,
+        phrases_total,
+        phrases_success,
+        phrases_failed,
+        rows_written,
+        error_message
+    )
+    VALUES (
+        $run_id,
+        $run_type,
+        $status,
+        CurrentUtcDatetime(),
+        $phrases_total,
+        $phrases_success,
+        $phrases_failed,
+        $rows_written,
+        $error_message
+    );
+    """
+
+    execute_ydb(
+        pool,
+        query,
+        {
+            "$run_id": (run_id, ydb.PrimitiveType.Utf8),
+            "$run_type": (RUN_TYPE, ydb.PrimitiveType.Utf8),
+            "$status": ("RUNNING", ydb.PrimitiveType.Utf8),
+            "$phrases_total": (0, ydb.PrimitiveType.Uint32),
+            "$phrases_success": (0, ydb.PrimitiveType.Uint32),
+            "$phrases_failed": (0, ydb.PrimitiveType.Uint32),
+            "$rows_written": (0, ydb.PrimitiveType.Uint32),
+            "$error_message": ("", ydb.PrimitiveType.Utf8),
+        },
+    )
+
+
+def update_parser_run_progress(
+    pool: ydb.QuerySessionPool,
+    run_id: str,
+    phrases_total: int,
+    phrases_success: int,
+    phrases_failed: int,
+    rows_written: int,
+    error_message: str = "",
+) -> None:
+    query = f"""
+    DECLARE $run_id AS Utf8;
+    DECLARE $status AS Utf8;
+    DECLARE $phrases_total AS Uint32;
+    DECLARE $phrases_success AS Uint32;
+    DECLARE $phrases_failed AS Uint32;
+    DECLARE $rows_written AS Uint32;
+    DECLARE $error_message AS Utf8;
+
+    UPDATE `{TABLE_RUNS}`
+    SET
+        status = $status,
+        phrases_total = $phrases_total,
+        phrases_success = $phrases_success,
+        phrases_failed = $phrases_failed,
+        rows_written = $rows_written,
+        error_message = $error_message
+    WHERE
+        run_id = $run_id;
+    """
+
+    execute_ydb(
+        pool,
+        query,
+        {
+            "$run_id": (run_id, ydb.PrimitiveType.Utf8),
+            "$status": ("RUNNING", ydb.PrimitiveType.Utf8),
+            "$phrases_total": (max(0, int(phrases_total)), ydb.PrimitiveType.Uint32),
+            "$phrases_success": (max(0, int(phrases_success)), ydb.PrimitiveType.Uint32),
+            "$phrases_failed": (max(0, int(phrases_failed)), ydb.PrimitiveType.Uint32),
+            "$rows_written": (max(0, int(rows_written)), ydb.PrimitiveType.Uint32),
+            "$error_message": (truncate_error(error_message), ydb.PrimitiveType.Utf8),
+        },
+    )
+
+
+def finish_parser_run(
+    pool: ydb.QuerySessionPool,
+    run_id: str,
+    status: str,
+    phrases_total: int,
+    phrases_success: int,
+    phrases_failed: int,
+    rows_written: int,
+    error_message: str = "",
+) -> None:
+    query = f"""
+    DECLARE $run_id AS Utf8;
+    DECLARE $status AS Utf8;
+    DECLARE $phrases_total AS Uint32;
+    DECLARE $phrases_success AS Uint32;
+    DECLARE $phrases_failed AS Uint32;
+    DECLARE $rows_written AS Uint32;
+    DECLARE $error_message AS Utf8;
+
+    UPDATE `{TABLE_RUNS}`
+    SET
+        status = $status,
+        finished_at = CurrentUtcDatetime(),
+        phrases_total = $phrases_total,
+        phrases_success = $phrases_success,
+        phrases_failed = $phrases_failed,
+        rows_written = $rows_written,
+        error_message = $error_message
+    WHERE
+        run_id = $run_id;
+    """
+
+    execute_ydb(
+        pool,
+        query,
+        {
+            "$run_id": (run_id, ydb.PrimitiveType.Utf8),
+            "$status": (status, ydb.PrimitiveType.Utf8),
+            "$phrases_total": (max(0, int(phrases_total)), ydb.PrimitiveType.Uint32),
+            "$phrases_success": (max(0, int(phrases_success)), ydb.PrimitiveType.Uint32),
+            "$phrases_failed": (max(0, int(phrases_failed)), ydb.PrimitiveType.Uint32),
+            "$rows_written": (max(0, int(rows_written)), ydb.PrimitiveType.Uint32),
+            "$error_message": (truncate_error(error_message), ydb.PrimitiveType.Utf8),
+        },
+    )
+
+
+# ============================================================
+# parser_tasks
+# ============================================================
+
+def build_parser_task_struct_type() -> ydb.StructType:
+    struct_type = ydb.StructType()
+    struct_type.add_member("run_id", ydb.PrimitiveType.Utf8)
+    struct_type.add_member("task_id", ydb.PrimitiveType.Utf8)
+    struct_type.add_member("phrase_id", ydb.PrimitiveType.Utf8)
+    struct_type.add_member("status", ydb.PrimitiveType.Utf8)
+    struct_type.add_member("attempt", ydb.PrimitiveType.Uint32)
+    struct_type.add_member("error_message", ydb.PrimitiveType.Utf8)
+    return struct_type
+
+
+def create_parser_tasks(
+    pool: ydb.QuerySessionPool,
+    run_id: str,
+    phrases: list[Phrase],
+) -> None:
+    if not phrases:
+        return
+
+    query = f"""
+    DECLARE $tasks AS List<Struct<
+        run_id: Utf8,
+        task_id: Utf8,
+        phrase_id: Utf8,
+        status: Utf8,
+        attempt: Uint32,
+        error_message: Utf8
+    >>;
+
+    UPSERT INTO `{TABLE_TASKS}` (
+        run_id,
+        task_id,
+        phrase_id,
+        status,
+        attempt,
+        error_message,
+        created_at
+    )
+    SELECT
+        run_id,
+        task_id,
+        phrase_id,
+        status,
+        attempt,
+        error_message,
+        CurrentUtcDatetime() AS created_at
+    FROM AS_TABLE($tasks);
+    """
+
+    task_rows = [
+        {
+            "run_id": run_id,
+            "task_id": str(uuid.uuid4()),
+            "phrase_id": phrase.phrase_id,
+            "status": "PENDING",
+            "attempt": 0,
+            "error_message": "",
+        }
+        for phrase in phrases
+    ]
+
+    execute_ydb(
+        pool,
+        query,
+        {
+            "$tasks": (
+                task_rows,
+                ydb.ListType(build_parser_task_struct_type()),
+            )
+        },
+    )
+
+
+def mark_parser_task_running(
+    pool: ydb.QuerySessionPool,
+    run_id: str,
+    task_id: str,
+    attempt: int,
+) -> None:
+    query = f"""
+    DECLARE $run_id AS Utf8;
+    DECLARE $task_id AS Utf8;
+    DECLARE $status AS Utf8;
+    DECLARE $attempt AS Uint32;
+    DECLARE $error_message AS Utf8;
+
+    UPDATE `{TABLE_TASKS}`
+    SET
+        status = $status,
+        attempt = $attempt,
+        started_at = CurrentUtcDatetime(),
+        error_message = $error_message
+    WHERE
+        run_id = $run_id
+        AND task_id = $task_id;
+    """
+
+    execute_ydb(
+        pool,
+        query,
+        {
+            "$run_id": (run_id, ydb.PrimitiveType.Utf8),
+            "$task_id": (task_id, ydb.PrimitiveType.Utf8),
+            "$status": ("PROCESSING", ydb.PrimitiveType.Utf8),
+            "$attempt": (max(1, int(attempt)), ydb.PrimitiveType.Uint32),
+            "$error_message": ("", ydb.PrimitiveType.Utf8),
+        },
+    )
+
+
+def mark_parser_task_success(
+    pool: ydb.QuerySessionPool,
+    run_id: str,
+    task_id: str,
+) -> None:
+    query = f"""
+    DECLARE $run_id AS Utf8;
+    DECLARE $task_id AS Utf8;
+    DECLARE $status AS Utf8;
+    DECLARE $error_message AS Utf8;
+
+    UPDATE `{TABLE_TASKS}`
+    SET
+        status = $status,
+        finished_at = CurrentUtcDatetime(),
+        error_message = $error_message
+    WHERE
+        run_id = $run_id
+        AND task_id = $task_id;
+    """
+
+    execute_ydb(
+        pool,
+        query,
+        {
+            "$run_id": (run_id, ydb.PrimitiveType.Utf8),
+            "$task_id": (task_id, ydb.PrimitiveType.Utf8),
+            "$status": ("SUCCESS", ydb.PrimitiveType.Utf8),
+            "$error_message": ("", ydb.PrimitiveType.Utf8),
+        },
+    )
+
+
+def mark_parser_task_failed(
+    pool: ydb.QuerySessionPool,
+    run_id: str,
+    task_id: str,
+    error_message: str,
+) -> None:
+    query = f"""
+    DECLARE $run_id AS Utf8;
+    DECLARE $task_id AS Utf8;
+    DECLARE $status AS Utf8;
+    DECLARE $error_message AS Utf8;
+
+    UPDATE `{TABLE_TASKS}`
+    SET
+        status = $status,
+        finished_at = CurrentUtcDatetime(),
+        error_message = $error_message
+    WHERE
+        run_id = $run_id
+        AND task_id = $task_id;
+    """
+
+    execute_ydb(
+        pool,
+        query,
+        {
+            "$run_id": (run_id, ydb.PrimitiveType.Utf8),
+            "$task_id": (task_id, ydb.PrimitiveType.Utf8),
+            "$status": ("FAILED", ydb.PrimitiveType.Utf8),
+            "$error_message": (truncate_error(error_message), ydb.PrimitiveType.Utf8),
+        },
+    )
+
+
+def read_task_metrics(pool: ydb.QuerySessionPool, run_id: str) -> dict[str, int]:
+    query = f"""
+    DECLARE $run_id AS Utf8;
+
+    SELECT
+        status,
+        COUNT(*) AS cnt
+    FROM `{TABLE_TASKS}`
+    WHERE run_id = $run_id
+    GROUP BY status;
+    """
+
+    result_sets = execute_ydb(
+        pool,
+        query,
+        {
+            "$run_id": (run_id, ydb.PrimitiveType.Utf8),
+        },
+    )
+
+    metrics = {
+        "total": 0,
+        "PENDING": 0,
+        "PROCESSING": 0,
+        "SUCCESS": 0,
+        "FAILED": 0,
+    }
+
+    if not result_sets:
+        return metrics
+
+    for row in result_sets[0].rows:
+        status = to_python_str(get_row_value(row, "status")).strip()
+        cnt = int(get_row_value(row, "cnt") or 0)
+
+        metrics[status] = cnt
+        metrics["total"] += cnt
+
+    return metrics
+
+
+def count_remaining_retryable_tasks(pool: ydb.QuerySessionPool, run_id: str) -> int:
+    query = f"""
+    DECLARE $run_id AS Utf8;
+    DECLARE $max_attempts AS Uint32;
+
+    SELECT
+        COUNT(*) AS cnt
+    FROM `{TABLE_TASKS}`
+    WHERE
+        run_id = $run_id
+        AND (
+            status = "PENDING"
+            OR status = "PROCESSING"
+            OR (
+                status = "FAILED"
+                AND attempt < $max_attempts
+            )
+        );
+    """
+
+    result_sets = execute_ydb(
+        pool,
+        query,
+        {
+            "$run_id": (run_id, ydb.PrimitiveType.Utf8),
+            "$max_attempts": (MAX_ATTEMPTS, ydb.PrimitiveType.Uint32),
+        },
+    )
+
+    if not result_sets or not result_sets[0].rows:
+        return 0
+
+    return int(get_row_value(result_sets[0].rows[0], "cnt") or 0)
+
+
+def count_rows_written_for_run(pool: ydb.QuerySessionPool, run_id: str) -> int:
+    query = f"""
+    DECLARE $run_id AS Utf8;
+
+    SELECT
+        COUNT(*) AS cnt
+    FROM `{TABLE_WEEKLY_DYNAMICS}`
+    WHERE run_id = $run_id;
+    """
+
+    result_sets = execute_ydb(
+        pool,
+        query,
+        {
+            "$run_id": (run_id, ydb.PrimitiveType.Utf8),
+        },
+    )
+
+    if not result_sets or not result_sets[0].rows:
+        return 0
+
+    return int(get_row_value(result_sets[0].rows[0], "cnt") or 0)
+
+
+# ============================================================
+# phrases
+# ============================================================
+
+def read_active_phrases(pool: ydb.QuerySessionPool) -> list[Phrase]:
+    limit_clause = ""
+
+    if PHRASES_LIMIT > 0:
+        limit_clause = f"LIMIT {PHRASES_LIMIT}"
+
+    query = f"""
+    SELECT
+        phrase_id,
+        phrase_text
+    FROM `{TABLE_PHRASES}`
+    WHERE is_active = true
+    ORDER BY phrase_id
+    {limit_clause};
+    """
+
+    result_sets = execute_ydb(pool, query)
+
+    if not result_sets:
+        return []
+
+    rows = result_sets[0].rows
+    phrases: list[Phrase] = []
+
+    for row in rows:
+        phrase_id = to_python_str(get_row_value(row, "phrase_id")).strip()
+        phrase_text = to_python_str(get_row_value(row, "phrase_text")).strip()
+
+        if not phrase_id:
+            logger.warning("Skip phrase row without phrase_id")
+            continue
+
+        if not phrase_text:
+            logger.warning("Skip phrase_id=%s because phrase_text is empty", phrase_id)
+            continue
+
+        phrases.append(
+            Phrase(
+                phrase_id=phrase_id,
+                phrase_text=phrase_text,
+            )
+        )
+
+    phrases.sort(key=lambda item: item.phrase_id)
+    return phrases
+
+
+def build_phrase_map(phrases: list[Phrase]) -> dict[str, Phrase]:
+    return {
+        phrase.phrase_id: phrase
+        for phrase in phrases
+    }
+
+
+def read_batch_tasks(
+    pool: ydb.QuerySessionPool,
+    run_id: str,
+    phrase_map: dict[str, Phrase],
+) -> list[ParserTask]:
+    query = f"""
+    DECLARE $run_id AS Utf8;
+    DECLARE $max_attempts AS Uint32;
+
+    SELECT
+        run_id,
+        task_id,
+        phrase_id,
+        attempt
+    FROM `{TABLE_TASKS}`
+    WHERE
+        run_id = $run_id
+        AND (
+            status = "PENDING"
+            OR (
+                status = "FAILED"
+                AND attempt < $max_attempts
+            )
+        )
+    ORDER BY phrase_id
+    LIMIT {max(1, int(BATCH_LIMIT))};
+    """
+
+    result_sets = execute_ydb(
+        pool,
+        query,
+        {
+            "$run_id": (run_id, ydb.PrimitiveType.Utf8),
+            "$max_attempts": (MAX_ATTEMPTS, ydb.PrimitiveType.Uint32),
+        },
+    )
+
+    if not result_sets:
+        return []
+
+    tasks: list[ParserTask] = []
+
+    for row in result_sets[0].rows:
+        phrase_id = to_python_str(get_row_value(row, "phrase_id")).strip()
+        phrase = phrase_map.get(phrase_id)
+
+        if phrase is None:
+            logger.warning("Skip task because phrase_id=%s not found in active phrases", phrase_id)
+            continue
+
+        tasks.append(
+            ParserTask(
+                run_id=to_python_str(get_row_value(row, "run_id")).strip(),
+                task_id=to_python_str(get_row_value(row, "task_id")).strip(),
+                phrase=phrase,
+                attempt=int(get_row_value(row, "attempt") or 0),
+            )
+        )
+
+    return tasks
+
+
+# ============================================================
+# Wordstat API
+# ============================================================
+
+def fetch_wordstat_dynamics(
+    phrase: str,
+    region_id: str,
+    device: str,
+    from_date: date,
+    to_date: date,
+) -> dict[str, Any]:
+    api_key = get_wordstat_api_key()
+    folder_id = get_folder_id()
+
+    payload = {
+        "phrase": phrase,
+        "period": PERIOD_TYPE,
+        "fromDate": f"{from_date.isoformat()}T00:00:00Z",
+        "toDate": f"{to_date.isoformat()}T23:59:59Z",
+        "regions": [str(region_id)],
+        "devices": [str(device)],
+        "folderId": folder_id,
+    }
+
+    headers = {
+        "Authorization": f"Api-Key {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    last_error: Exception | None = None
+
+    for attempt in range(1, WORDSTAT_MAX_RETRIES + 1):
+        try:
+            response = requests.post(
+                WORDSTAT_DYNAMICS_URL,
+                headers=headers,
+                json=payload,
+                timeout=WORDSTAT_TIMEOUT_SECONDS,
+            )
+
+            if response.status_code in (429, 500, 502, 503, 504):
+                raise RuntimeError(
+                    f"Retryable Wordstat HTTP {response.status_code}: "
+                    f"{response.text[:1000]}"
+                )
+
+            if response.status_code >= 400:
+                raise RuntimeError(
+                    f"Wordstat HTTP {response.status_code}: "
+                    f"{response.text[:2000]}"
+                )
+
+            try:
+                return response.json()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to parse Wordstat JSON response: {response.text[:2000]}"
+                ) from exc
+
+        except Exception as exc:
+            last_error = exc
+
+            if attempt >= WORDSTAT_MAX_RETRIES:
+                break
+
+            sleep_seconds = WORDSTAT_RETRY_BASE_SLEEP_SECONDS * (2 ** (attempt - 1))
+
+            logger.warning(
+                "Wordstat retry %s/%s for phrase=%r region_id=%s device=%s after error: %s",
+                attempt,
+                WORDSTAT_MAX_RETRIES,
+                phrase,
+                region_id,
+                device,
+                exc,
+            )
+
+            time.sleep(sleep_seconds)
+
+    raise RuntimeError(str(last_error))
+
+
+def build_weekly_rows_from_wordstat_response(
+    response_json: dict[str, Any],
+    phrase_id: str,
+    region_id: str,
+    device: str,
+    run_id: str,
+) -> list[WeeklyRow]:
+    results = response_json.get("results", [])
+
+    if not isinstance(results, list):
+        raise RuntimeError(f"Unexpected Wordstat response shape: {response_json}")
+
+    rows: list[WeeklyRow] = []
+
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+
+        raw_date = item.get("date")
+
+        if not raw_date:
+            continue
+
+        period_start = parse_rfc3339_date(str(raw_date))
+        period_end = period_start + timedelta(days=6)
+
+        try:
+            shows = parse_int_safely(item.get("count", 0))
+        except Exception:
+            shows = 0
+
+        try:
+            share = parse_float_safely(item.get("share", 0.0))
+        except Exception:
+            share = 0.0
+
+        rows.append(
+            WeeklyRow(
+                phrase_id=phrase_id,
+                region_id=str(region_id),
+                device=str(device),
+                period_start=period_start,
+                period_end=period_end,
+                period_type=PERIOD_TYPE,
+                shows=shows,
+                share=share,
+                run_id=run_id,
+            )
+        )
+
+    rows.sort(key=lambda row: row.period_start)
+    return rows
+
+
+# ============================================================
+# wordstat_weekly_dynamics
+# ============================================================
+
+def delete_weekly_rows_for_phrase_region_device(
+    pool: ydb.QuerySessionPool,
+    phrase_id: str,
+    region_id: str,
+    device: str,
+    from_date: date,
+    to_date: date,
+) -> None:
+    query = f"""
+    DECLARE $phrase_id AS Utf8;
+    DECLARE $region_id AS {YDB_REGION_ID_TYPE};
+    DECLARE $device AS Utf8;
+    DECLARE $period_type AS Utf8;
+    DECLARE $from_date AS Date;
+    DECLARE $to_date AS Date;
+
+    DELETE FROM `{TABLE_WEEKLY_DYNAMICS}`
+    WHERE
+        phrase_id = $phrase_id
+        AND region_id = $region_id
+        AND device = $device
+        AND period_type = $period_type
+        AND period_start >= $from_date
+        AND period_start <= $to_date;
+    """
+
+    execute_ydb(
+        pool,
+        query,
+        {
+            "$phrase_id": (phrase_id, ydb.PrimitiveType.Utf8),
+            "$region_id": (
+                normalize_scalar_value(region_id, YDB_REGION_ID_TYPE),
+                ydb_primitive_type(YDB_REGION_ID_TYPE),
+            ),
+            "$device": (device, ydb.PrimitiveType.Utf8),
+            "$period_type": (PERIOD_TYPE, ydb.PrimitiveType.Utf8),
+            "$from_date": (from_date, ydb.PrimitiveType.Date),
+            "$to_date": (to_date, ydb.PrimitiveType.Date),
+        },
+    )
+
+
+def upsert_weekly_rows(
+    pool: ydb.QuerySessionPool,
+    rows: list[WeeklyRow],
+) -> int:
+    if not rows:
+        return 0
+
+    loaded_at_expr = yql_now_expression(YDB_LOADED_AT_TYPE)
+
+    query = f"""
+    DECLARE $rows AS List<Struct<
+        phrase_id: Utf8,
+        region_id: {YDB_REGION_ID_TYPE},
+        device: Utf8,
+        period_start: Date,
+        period_end: Date,
+        period_type: Utf8,
+        shows: {YDB_SHOWS_TYPE},
+        share: Double,
+        run_id: Utf8
+    >>;
+
+    UPSERT INTO `{TABLE_WEEKLY_DYNAMICS}` (
+        phrase_id,
+        region_id,
+        device,
+        period_start,
+        period_end,
+        period_type,
+        shows,
+        share,
+        run_id,
+        loaded_at
+    )
+    SELECT
+        phrase_id,
+        region_id,
+        device,
+        period_start,
+        period_end,
+        period_type,
+        shows,
+        share,
+        run_id,
+        {loaded_at_expr} AS loaded_at
+    FROM AS_TABLE($rows);
+    """
+
+    execute_ydb(
+        pool,
+        query,
+        {
+            "$rows": (
+                build_weekly_row_params(rows),
+                ydb.ListType(build_weekly_row_struct_type()),
+            )
+        },
+    )
+
+    return len(rows)
+
+
+def replace_weekly_rows_for_phrase_region_device(
+    pool: ydb.QuerySessionPool,
+    phrase_id: str,
+    region_id: str,
+    device: str,
+    from_date: date,
+    to_date: date,
+    rows: list[WeeklyRow],
+) -> int:
+    delete_weekly_rows_for_phrase_region_device(
+        pool=pool,
+        phrase_id=phrase_id,
+        region_id=region_id,
+        device=device,
+        from_date=from_date,
+        to_date=to_date,
+    )
+
+    return upsert_weekly_rows(pool=pool, rows=rows)
+
+
+# ============================================================
+# Main handler
+# ============================================================
+
+def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    if isinstance(event, dict) and event.get("telegram_test") is True:
+        project_env = os.getenv("PROJECT_ENV", "unknown")
+
+        send_telegram_message(
+            f"✅ <b>Wordstat Parser</b>\n\n"
+            f"Telegram notifications test\n"
+            f"env: <b>{project_env}</b>"
+        )
+
+        return {
+            "statusCode": 200,
+            "body": "Telegram test notification sent"
+        }
+        
+    started_at = datetime.now(timezone.utc)
+    from_date, to_date = get_last_full_weeks_range(WEEKS_BACK)
+
+    pool: ydb.QuerySessionPool | None = None
+    run_id = ""
+    created_new_run = False
+
+    batch_rows_written = 0
+    batch_success = 0
+    batch_failed = 0
+    errors: list[str] = []
+
+    try:
+        if BATCH_LIMIT < 1:
+            raise RuntimeError("BATCH_LIMIT must be >= 1")
+
+        if MAX_ATTEMPTS < 1:
+            raise RuntimeError("MAX_ATTEMPTS must be >= 1")
+
+        if not WORDSTAT_REGIONS:
+            raise RuntimeError("WORDSTAT_REGIONS / WORDSTAT_REGION_IDS is empty")
+
+        if not WORDSTAT_DEVICES:
+            raise RuntimeError("WORDSTAT_DEVICES is empty")
+
+        pool = get_ydb_pool()
+
+        active_phrases = read_active_phrases(pool)
+        phrase_map = build_phrase_map(active_phrases)
+
+        if not active_phrases:
+            run_id = str(uuid.uuid4())
+            create_parser_run(pool, run_id)
+            finish_parser_run(
+                pool=pool,
+                run_id=run_id,
+                status="SUCCESS",
+                phrases_total=0,
+                phrases_success=0,
+                phrases_failed=0,
+                rows_written=0,
+                error_message="No active phrases found",
+            )
+
+            finished_at = datetime.now(timezone.utc)
+
+            send_telegram_message(
+                build_run_finished_telegram_message(
+                    run_id=run_id,
+                    status="SUCCESS",
+                    phrases_total=0,
+                    phrases_success=0,
+                    phrases_failed=0,
+                    rows_written=0,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    from_date=from_date,
+                    to_date=to_date,
+                    error_message="No active phrases found",
+                )
+            )
+
+            return json_response(
+                200,
+                {
+                    "run_id": run_id,
+                    "status": "SUCCESS",
+                    "message": "No active phrases found",
+                    "started_at": started_at.isoformat(),
+                    "finished_at": finished_at.isoformat(),
+                    "from_date": from_date.isoformat(),
+                    "to_date": to_date.isoformat(),
+                    "period_type": PERIOD_TYPE,
+                    "regions": WORDSTAT_REGIONS,
+                    "devices": WORDSTAT_DEVICES,
+                    "phrases_total": 0,
+                    "phrases_success": 0,
+                    "phrases_failed": 0,
+                    "rows_written": 0,
+                    "skip_if_range_complete": SKIP_IF_RANGE_COMPLETE,
+                },
+            )
+
+        existing_run_id = find_running_parser_run(pool)
+
+        if (
+            not existing_run_id
+            and PHRASES_LIMIT == 0
+            and SKIP_IF_RANGE_COMPLETE
+            and dynamics_range_is_complete(
+                pool=pool,
+                active_phrases=active_phrases,
+                from_date=from_date,
+                to_date=to_date,
+            )
+        ):
+            finished_at = datetime.now(timezone.utc)
+
+            if telegram_env_bool("TELEGRAM_NOTIFY_ON_SKIP", False):
+                send_telegram_message(
+                    f"⏭️ {get_telegram_message_header()}\n\n"
+                    f"<b>Режим пропущен</b>\n\n"
+                    f"run_type: <code>{escape_html(RUN_TYPE)}</code>\n"
+                    f"status: <b>SKIPPED_ALREADY_LOADED</b>\n"
+                    f"period_type: <code>{escape_html(PERIOD_TYPE)}</code>\n"
+                    f"Период: <b>{from_date.isoformat()} — {to_date.isoformat()}</b>\n"
+                    f"Фраз активно: <b>{len(active_phrases)}</b>\n"
+                    f"Причина: диапазон уже полностью загружен"
+                )
+
+            return json_response(
+                200,
+                {
+                    "run_id": "",
+                    "status": "SKIPPED_ALREADY_LOADED",
+                    "message": "Weekly dynamics range is already fully loaded",
+                    "created_new_run": False,
+                    "started_at": started_at.isoformat(),
+                    "finished_at": finished_at.isoformat(),
+                    "from_date": from_date.isoformat(),
+                    "to_date": to_date.isoformat(),
+                    "period_type": PERIOD_TYPE,
+                    "regions": WORDSTAT_REGIONS,
+                    "devices": WORDSTAT_DEVICES,
+                    "phrases_limit": PHRASES_LIMIT,
+                    "batch_limit": BATCH_LIMIT,
+                    "max_attempts": MAX_ATTEMPTS,
+                    "skip_if_range_complete": SKIP_IF_RANGE_COMPLETE,
+                    "phrases_total": len(active_phrases),
+                    "rows_written": 0,
+                    "error_message": "",
+                },
+            )
+
+        if existing_run_id:
+            run_id = existing_run_id
+            logger.info("Continue existing parser run: run_id=%s", run_id)
+        else:
+            run_id = str(uuid.uuid4())
+            create_parser_run(pool, run_id)
+            create_parser_tasks(pool, run_id, active_phrases)
+            created_new_run = True
+            logger.info(
+                "Created new parser run and tasks: run_id=%s, phrases=%s",
+                run_id,
+                len(active_phrases),
+            )
+
+            send_telegram_message(
+                build_run_started_telegram_message(
+                    run_id=run_id,
+                    phrases_total=len(active_phrases),
+                    from_date=from_date,
+                    to_date=to_date,
+                )
+            )
+
+        tasks = read_batch_tasks(
+            pool=pool,
+            run_id=run_id,
+            phrase_map=phrase_map,
+        )
+
+        logger.info(
+            "Loaded task batch: run_id=%s, batch_size=%s, batch_limit=%s",
+            run_id,
+            len(tasks),
+            BATCH_LIMIT,
+        )
+
+        for task in tasks:
+            phrase = task.phrase
+            task_failed = False
+            task_rows_written = 0
+            task_errors: list[str] = []
+            next_attempt = task.attempt + 1
+
+            mark_parser_task_running(
+                pool=pool,
+                run_id=task.run_id,
+                task_id=task.task_id,
+                attempt=next_attempt,
+            )
+
+            for region_id in WORDSTAT_REGIONS:
+                for device in WORDSTAT_DEVICES:
+                    try:
+                        response_json = fetch_wordstat_dynamics(
+                            phrase=phrase.phrase_text,
+                            region_id=region_id,
+                            device=device,
+                            from_date=from_date,
+                            to_date=to_date,
+                        )
+
+                        weekly_rows = build_weekly_rows_from_wordstat_response(
+                            response_json=response_json,
+                            phrase_id=phrase.phrase_id,
+                            region_id=region_id,
+                            device=device,
+                            run_id=run_id,
+                        )
+
+                        written_count = replace_weekly_rows_for_phrase_region_device(
+                            pool=pool,
+                            phrase_id=phrase.phrase_id,
+                            region_id=region_id,
+                            device=device,
+                            from_date=from_date,
+                            to_date=to_date,
+                            rows=weekly_rows,
+                        )
+
+                        task_rows_written += written_count
+
+                        logger.info(
+                            "Processed task_id=%s, phrase_id=%s, phrase=%r, region_id=%s, device=%s, rows=%s",
+                            task.task_id,
+                            phrase.phrase_id,
+                            phrase.phrase_text,
+                            region_id,
+                            device,
+                            written_count,
+                        )
+
+                    except Exception as exc:
+                        task_failed = True
+
+                        error_text = (
+                            f"task_id={task.task_id}, "
+                            f"phrase_id={phrase.phrase_id}, "
+                            f"phrase={phrase.phrase_text!r}, "
+                            f"region_id={region_id}, "
+                            f"device={device}, "
+                            f"attempt={next_attempt}: {exc}"
+                        )
+
+                        logger.exception(error_text)
+                        task_errors.append(error_text)
+                        errors.append(error_text)
+
+            if task_failed:
+                batch_failed += 1
+                mark_parser_task_failed(
+                    pool=pool,
+                    run_id=task.run_id,
+                    task_id=task.task_id,
+                    error_message="\n".join(task_errors),
+                )
+            else:
+                batch_success += 1
+                mark_parser_task_success(
+                    pool=pool,
+                    run_id=task.run_id,
+                    task_id=task.task_id,
+                )
+
+            batch_rows_written += task_rows_written
+
+        task_metrics = read_task_metrics(pool, run_id)
+        remaining_retryable_tasks = count_remaining_retryable_tasks(pool, run_id)
+        rows_written_total = count_rows_written_for_run(pool, run_id)
+
+        phrases_total = task_metrics["total"]
+        phrases_success = task_metrics["SUCCESS"]
+        phrases_failed = task_metrics["FAILED"]
+
+        error_message = "\n".join(errors)
+
+        if remaining_retryable_tasks > 0:
+            final_status = "RUNNING"
+            http_status = 200
+
+            update_parser_run_progress(
+                pool=pool,
+                run_id=run_id,
+                phrases_total=phrases_total,
+                phrases_success=phrases_success,
+                phrases_failed=phrases_failed,
+                rows_written=rows_written_total,
+                error_message=error_message,
+            )
+        else:
+            if phrases_failed == 0:
+                final_status = "SUCCESS"
+                http_status = 200
+            elif phrases_success > 0:
+                final_status = "PARTIAL_SUCCESS"
+                http_status = 207
+            else:
+                final_status = "FAILED"
+                http_status = 500
+
+            finish_parser_run(
+                pool=pool,
+                run_id=run_id,
+                status=final_status,
+                phrases_total=phrases_total,
+                phrases_success=phrases_success,
+                phrases_failed=phrases_failed,
+                rows_written=rows_written_total,
+                error_message=error_message,
+            )
+
+        finished_at = datetime.now(timezone.utc)
+
+        if final_status != "RUNNING":
+            send_telegram_message(
+                build_run_finished_telegram_message(
+                    run_id=run_id,
+                    status=final_status,
+                    phrases_total=phrases_total,
+                    phrases_success=phrases_success,
+                    phrases_failed=phrases_failed,
+                    rows_written=rows_written_total,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    from_date=from_date,
+                    to_date=to_date,
+                    error_message=error_message,
+                )
+            )
+
+        return json_response(
+            http_status,
+            {
+                "run_id": run_id,
+                "status": final_status,
+                "created_new_run": created_new_run,
+                "started_at": started_at.isoformat(),
+                "finished_at": finished_at.isoformat(),
+                "from_date": from_date.isoformat(),
+                "to_date": to_date.isoformat(),
+                "period_type": PERIOD_TYPE,
+                "regions": WORDSTAT_REGIONS,
+                "devices": WORDSTAT_DEVICES,
+                "phrases_limit": PHRASES_LIMIT,
+                "batch_limit": BATCH_LIMIT,
+                "max_attempts": MAX_ATTEMPTS,
+                "skip_if_range_complete": SKIP_IF_RANGE_COMPLETE,
+                "batch_tasks_loaded": len(tasks),
+                "batch_success": batch_success,
+                "batch_failed": batch_failed,
+                "batch_rows_written": batch_rows_written,
+                "remaining_retryable_tasks": remaining_retryable_tasks,
+                "phrases_total": phrases_total,
+                "phrases_success": phrases_success,
+                "phrases_failed": phrases_failed,
+                "rows_written": rows_written_total,
+                "error_message": truncate_error(error_message),
+            },
+        )
+
+    except Exception as exc:
+        error_message = truncate_error(str(exc))
+
+        logger.exception(
+            "Fatal Wordstat ETL error: run_id=%s, error=%s",
+            run_id,
+            error_message,
+        )
+
+        if pool is not None and run_id:
+            try:
+                task_metrics = read_task_metrics(pool, run_id)
+                rows_written_total = count_rows_written_for_run(pool, run_id)
+
+                finish_parser_run(
+                    pool=pool,
+                    run_id=run_id,
+                    status="FAILED",
+                    phrases_total=task_metrics["total"],
+                    phrases_success=task_metrics["SUCCESS"],
+                    phrases_failed=task_metrics["FAILED"],
+                    rows_written=rows_written_total,
+                    error_message=error_message,
+                )
+            except Exception:
+                logger.exception("Failed to update parser_runs after fatal error")
+
+        finished_at = datetime.now(timezone.utc)
+
+        send_telegram_message(
+            build_run_failed_telegram_message(
+                run_id=run_id,
+                started_at=started_at,
+                finished_at=finished_at,
+                from_date=from_date,
+                to_date=to_date,
+                error_message=error_message,
+                batch_rows_written=batch_rows_written,
+            )
+        )
+
+        return json_response(
+            500,
+            {
+                "run_id": run_id,
+                "status": "FAILED",
+                "started_at": started_at.isoformat(),
+                "finished_at": finished_at.isoformat(),
+                "from_date": from_date.isoformat(),
+                "to_date": to_date.isoformat(),
+                "period_type": PERIOD_TYPE,
+                "regions": WORDSTAT_REGIONS,
+                "devices": WORDSTAT_DEVICES,
+                "phrases_limit": PHRASES_LIMIT,
+                "batch_limit": BATCH_LIMIT,
+                "max_attempts": MAX_ATTEMPTS,
+                "skip_if_range_complete": SKIP_IF_RANGE_COMPLETE,
+                "batch_rows_written": batch_rows_written,
+                "error_message": error_message,
+            },
+        )
